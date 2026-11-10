@@ -653,7 +653,8 @@ function setChargeBillMany(list, billYm) {
 
 /* ===== 信用卡帳單週期 ===== */
 
-const PAY_TAG = '繳款·';   // 繳款轉帳的 note 前綴，後接該期結帳日(yyyy-MM-dd)，用來判定「已繳」
+const PAY_TAG = '繳款·';   // (舊)繳款轉帳的 note 前綴，用來判定「已繳」；新版改用下面的標記分頁，此前綴僅為相容舊資料
+const PAID_SHEET = '繳款標記';   // 專用隱藏分頁：記錄哪張卡的哪一期帳單已標示繳款（不動任何帳戶金額）
 
 function clampDay_(year, monthIdx, day) {
   const lastDay = new Date(year, monthIdx + 1, 0).getDate();
@@ -697,10 +698,33 @@ function dueDateFor_(closeDate, dueDay) {
   return Utilities.formatDate(new Date(yy, mm, clampDay_(yy, mm, dueDay), 12, 0, 0), TZ, 'yyyy-MM-dd');
 }
 
-/** 該期(以結帳月 ym='yyyy-MM' 識別)是否已記錄繳款：找「轉入該卡且 note 帶 繳款·ym」的轉帳。
- *  用「月份」而非確切日期，這樣結帳日在 23/24 間微調也不會弄亂已繳判定。 */
-function isCyclePaid_(card, ym) {
-  if (!ym) return false;
+/** 取得(必要時建立)「繳款標記」隱藏分頁 */
+function ensurePaidSheet_() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  let sh = ss.getSheetByName(PAID_SHEET);
+  if (!sh) {
+    sh = ss.insertSheet(PAID_SHEET);
+    sh.getRange(1, 1, 1, 3).setValues([['卡名', '結帳月', '標記時間']]);
+    sh.getRange('B:B').setNumberFormat('@');   // 結帳月存純文字，避免 'yyyy-MM' 被當成日期
+    sh.hideSheet();
+  }
+  return sh;
+}
+
+/** 讀「繳款標記」分頁 → [{card, ym}]（結帳月容錯：試算表可能把字串存成日期） */
+function paidRows_() {
+  const sh = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(PAID_SHEET);
+  if (!sh) return [];
+  const n = sh.getLastRow() - 1;
+  if (n < 1) return [];
+  return sh.getRange(2, 1, n, 2).getValues().map(r => ({
+    card: String(r[0]).trim(),
+    ym: (r[1] instanceof Date) ? Utilities.formatDate(r[1], TZ, 'yyyy-MM') : String(r[1]).trim()
+  }));
+}
+
+/** (相容舊資料)該期是否有舊式「繳款轉帳」(轉入該卡且 note 帶 繳款·ym) */
+function hasLegacyPayXfer_(card, ym) {
   const tag = PAY_TAG + ym;
   const [y, m] = ym.split('-').map(Number);
   const ss = SpreadsheetApp.getActiveSpreadsheet();
@@ -708,10 +732,16 @@ function isCyclePaid_(card, ym) {
     const dt = new Date(y, (m - 1) + k, 1);
     const sh = ss.getSheetByName(Utilities.formatDate(dt, TZ, 'yyyy-MM'));
     if (!sh) continue;
-    const hit = readTxns_(sh).some(t => t.type === '轉帳' && t.accountIn === card && String(t.note || '').indexOf(tag) >= 0);
-    if (hit) return true;
+    if (readTxns_(sh).some(t => t.type === '轉帳' && t.accountIn === card && String(t.note || '').indexOf(tag) >= 0)) return true;
   }
   return false;
+}
+
+/** 該期(結帳月 ym)是否已標示繳款：先看標記分頁，再相容舊式繳款轉帳 */
+function isCyclePaid_(card, ym) {
+  if (!ym) return false;
+  if (paidRows_().some(r => r.card === card && r.ym === ym)) return true;
+  return hasLegacyPayXfer_(card, ym);
 }
 
 /** ym 加 n 個月 → 'yyyy-MM' */
@@ -882,36 +912,35 @@ function setChargeBill(sheet, row, billYm) {
   return { ok: true };
 }
 
-/** 記錄繳款：依該期付款方拆「我/家」各產生一筆轉帳(來源帳戶→卡)，note 標記該期以利判定已繳 */
-function recordCardPayment(card, ym, mineAcct, famAcct, mineAmtIn, famAmtIn) {
+/** 將某期帳單標示為「已繳款」：只寫一筆標記，不動任何帳戶金額（實際轉帳由使用者手動處理） */
+function markCardPaid(card, ym) {
+  if (!ym) return { ok: false, msg: '缺少期別' };
   const st = getCardStatement(card, ym);
   if (!st.closeDate) return { ok: false, msg: '請先設定結帳日' };
-  if (st.paid) return { ok: false, msg: '這期已記錄過繳款' };
-
-  const note = PAY_TAG + st.ym;            // 用結帳月標記，日期微調不影響已繳判定
-  const payDate = st.dueDate || st.closeDate;
-  // 金額以前端填的「銀行帳單實際金額」為準（沒填才用 App 估算）；
-  // 與已記錄刷卡的差額會自然留在卡片累計餘額、滾到下一期，不必追入帳日。
-  // 預設：家裡＝家的份；我的＝其餘（含代墊的錢，我先付、之後別人還我）
-  const famAmt = (famAmtIn === '' || famAmtIn == null) ? Math.round(st.fam) : Math.round(Number(famAmtIn));
-  const mineAmt = (mineAmtIn === '' || mineAmtIn == null) ? (Math.round(st.total) - famAmt) : Math.round(Number(mineAmtIn));
-  if (mineAmt <= 0 && famAmt <= 0) return { ok: false, msg: '金額需大於 0' };
-  if (mineAmt > 0 && mineAcct) {
-    addTransaction({ type: '轉帳', amount: mineAmt, date: payDate, accountOut: mineAcct, accountIn: card, category: '轉帳', note: note });
-  }
-  if (famAmt > 0 && famAcct) {
-    addTransaction({ type: '轉帳', amount: famAmt, date: payDate, accountOut: famAcct, accountIn: card, category: '轉帳', note: note });
-  }
+  if (st.paid) return { ok: false, msg: '這期已標示繳款' };
+  const sh = ensurePaidSheet_();
+  const row = sh.getLastRow() + 1;
+  sh.getRange(row, 2).setNumberFormat('@');
+  sh.getRange(row, 1, 1, 3).setValues([[card, st.ym, Utilities.formatDate(new Date(), TZ, 'yyyy-MM-dd HH:mm')]]);
   return { ok: true };
 }
 
-/** 撤銷某期繳款：刪掉該期繳款產生的轉帳(轉入該卡、note 帶 繳款·ym)，帳戶金額即回到繳費前 */
-function reverseCardPayment(card, ym) {
+/** 取消某期的「已繳款」標示：移除標記分頁的對應列；若是舊式繳款轉帳則一併刪除(還原帳戶) */
+function reverseCardPaid(card, ym) {
   if (!ym) return { ok: false, msg: '缺少期別' };
-  const tag = PAY_TAG + ym;
-  const [y, m] = ym.split('-').map(Number);
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   let removed = 0;
+  // 1) 移除新版標記
+  const psh = ss.getSheetByName(PAID_SHEET);
+  if (psh) {
+    const rows = paidRows_();
+    for (let i = rows.length - 1; i >= 0; i--) {
+      if (rows[i].card === card && rows[i].ym === ym) { psh.deleteRow(i + 2); removed++; }
+    }
+  }
+  // 2) 相容舊資料：若還有舊式繳款轉帳，刪掉以還原帳戶金額
+  const tag = PAY_TAG + ym;
+  const [y, m] = ym.split('-').map(Number);
   for (let k = 0; k <= 2; k++) {
     const dt = new Date(y, (m - 1) + k, 1);
     const sh = ss.getSheetByName(Utilities.formatDate(dt, TZ, 'yyyy-MM'));
@@ -919,13 +948,13 @@ function reverseCardPayment(card, ym) {
     const last = sh.getLastRow();
     if (last < 2) continue;
     const vals = sh.getRange(2, 1, last - 1, TXN_HEADERS.length).getValues();
-    const rows = [];
+    const del = [];
     vals.forEach((r, i) => {
-      if (r[1] === '轉帳' && r[3] === card && String(r[6] || '').indexOf(tag) >= 0) rows.push(i + 2);
+      if (r[1] === '轉帳' && r[3] === card && String(r[6] || '').indexOf(tag) >= 0) del.push(i + 2);
     });
-    rows.sort((a, b) => b - a).forEach(rw => { sh.deleteRow(rw); removed++; });   // 由下往上刪，避免列號位移
+    del.sort((a, b) => b - a).forEach(rw => { sh.deleteRow(rw); removed++; });   // 由下往上刪，避免列號位移
   }
-  return { ok: removed > 0, removed: removed, msg: removed ? '' : '找不到這期的繳款紀錄' };
+  return { ok: removed > 0, removed: removed, msg: removed ? '' : '找不到這期的繳款標記' };
 }
 
 /** 刪除某月某一列（前端清單的操作選單用） */
