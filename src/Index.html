@@ -1184,9 +1184,39 @@
       $('partyPay').innerHTML = `<div class="card" style="padding:10px 14px">
           <div class="t2" style="color:var(--muted);line-height:1.7">勾「實際已還」的品項（不動金額，只修正標記）。<br>
             還款紀錄共 <b style="color:var(--ink)">${fmt(d.repaid)}</b> ｜ 已勾已還 <b id="reconSum">$0</b></div>
+          <div style="margin-top:8px"><span class="pill" onclick="autoMatch()">✨ 自動配對建議</span></div>
         </div>
         <button class="sheet-btn primary" style="margin-top:8px" onclick="saveRecon()">儲存對帳</button>`;
       recalcRecon();
+    }
+    // 用「已收還款總額」反推：找出加起來剛好等於它的代墊組合，自動勾起來當建議
+    function autoMatch(){
+      const d=PARTYD, target=Math.round(d.repaid);
+      if(target<=0){ toast('沒有還款紀錄可配對'); return; }
+      const items=d.charges.map((c,i)=>({i, a:Math.round(c.amount)}));
+      const pick=subsetSum(items, target);
+      if(!pick){ toast('湊不出剛好等於已收款的組合，可能有部分款／找零，請手動勾'); return; }
+      const picked={}; pick.forEach(i=>picked[i]=true);
+      document.querySelectorAll('#partyList .rchk').forEach(ch=>{ ch.checked = !!picked[+ch.dataset.i]; });
+      recalcRecon();
+      toast('已帶入配對建議，請核對再存');
+    }
+    function subsetSum(items, target){
+      const arr=items.slice().sort((x,y)=>y.a-x.a);   // 大到小，加速剪枝
+      const n=arr.length, suf=new Array(n+1).fill(0);
+      for(let k=n-1;k>=0;k--) suf[k]=suf[k+1]+arr[k].a;
+      let steps=0; const MAX=300000, chosen=[];
+      function dfs(idx, rem){
+        if(++steps>MAX) return null;
+        if(rem===0) return chosen.map(k=>arr[k].i);
+        if(idx>=n || rem<0 || rem>suf[idx]) return null;
+        chosen.push(idx);
+        const inc=dfs(idx+1, rem-arr[idx].a);
+        if(inc) return inc;
+        chosen.pop();
+        return dfs(idx+1, rem);
+      }
+      return dfs(0, target);
     }
     function recalcRecon(){
       let s=0; document.querySelectorAll('#partyList .rchk:checked').forEach(ch=>{ s+=PARTYD.charges[+ch.dataset.i].amount; });
