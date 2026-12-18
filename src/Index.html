@@ -451,7 +451,8 @@
       <div class="grip"></div>
       <div class="sheet-title" id="partyTitle">代墊明細</div>
       <div class="sheet-sum" id="partySum" style="padding-top:0;text-align:center;margin-bottom:8px"></div>
-      <div style="display:flex;justify-content:flex-end;margin-bottom:6px">
+      <div style="display:flex;justify-content:flex-end;gap:8px;margin-bottom:6px">
+        <span class="pill" id="reconPill" onclick="toggleRecon()">對帳整理</span>
         <span class="pill" onclick="copyPartyDetail()">複製明細</span>
       </div>
       <div class="card" id="partyList"></div>
@@ -1144,9 +1145,10 @@
     }
 
     // ---- 某人代墊明細 ＋ 打包還款 ----
-    let PARTYD = null;
+    let PARTYD = null, PRECON = false;
     function openParty(i){ openPartyName(SETTLE.list[i].party); }
     function openPartyName(p){
+      PRECON = false;
       $('partySheet').classList.add('show');
       $('partyTitle').textContent = p+' 代墊明細';
       $('partySum').innerHTML=''; $('partyList').innerHTML=STMT_SKEL; $('partyPay').innerHTML='';
@@ -1154,20 +1156,52 @@
         .withFailureHandler(e=>{ $('partyList').innerHTML='<div class="empty">讀取失敗，請再試一次</div>'; err(e); })
         .getPartyDetail(p);
     }
+    function toggleRecon(){ PRECON=!PRECON; renderParty(); }
     function renderParty(){
       const d=PARTYD;
       $('partyTitle').textContent = d.party+' 代墊明細';
       $('partySum').innerHTML = `<span class="t2" style="color:var(--muted)">共代墊 <b style="color:var(--ink)">${fmt(d.totalCharged)}</b> ｜ 已還 <b style="color:var(--income)">${fmt(d.repaid)}</b> ｜ 尚欠 <b style="color:var(--expense)">${fmt(d.owed)}</b></span>`;
+      $('reconPill').textContent = PRECON ? '完成' : '對帳整理';
+      $('reconPill').classList.toggle('on', PRECON);
       $('partyList').innerHTML = d.charges.length ? d.charges.map((c,i)=>{
-        const lead = c.paid
-          ? '<span style="color:var(--income);font-weight:700;font-size:12px;flex:none;width:46px;text-align:center">已還✓</span>'
-          : `<input type="checkbox" class="pchk" data-i="${i}" onchange="recalcParty()" style="width:18px;height:18px;accent-color:var(--accent);flex:none">`;
-        const dim = c.paid?'opacity:.5':'';
+        let lead;
+        if(PRECON){
+          lead = `<input type="checkbox" class="rchk" data-i="${i}" ${c.paid?'checked':''} onchange="recalcRecon()" style="width:18px;height:18px;accent-color:var(--accent);flex:none">`;
+        } else if(c.paid){
+          lead = '<span style="color:var(--income);font-weight:700;font-size:12px;flex:none;width:46px;text-align:center">已還✓</span>';
+        } else {
+          lead = `<input type="checkbox" class="pchk" data-i="${i}" onchange="recalcParty()" style="width:18px;height:18px;accent-color:var(--accent);flex:none">`;
+        }
+        const dim = (!PRECON && c.paid)?'opacity:.5':'';
         return `<div class="row">${lead}<div class="mid"><div class="t1" style="${dim}">${c.desc}</div>
           <div class="t2" style="${dim}">${c.date.slice(5)} ${c.time}</div></div>
           <div class="amt num" style="${dim};color:var(--expense)">-${fmt(c.amount)}</div></div>`;
       }).join('') : '<div class="empty">沒有代墊紀錄</div>';
-      renderPartyPay();
+      if(PRECON) renderReconPay(); else renderPartyPay();
+    }
+    function renderReconPay(){
+      const d=PARTYD;
+      $('partyPay').innerHTML = `<div class="card" style="padding:10px 14px">
+          <div class="t2" style="color:var(--muted);line-height:1.7">勾「實際已還」的品項（不動金額，只修正標記）。<br>
+            還款紀錄共 <b style="color:var(--ink)">${fmt(d.repaid)}</b> ｜ 已勾已還 <b id="reconSum">$0</b></div>
+        </div>
+        <button class="sheet-btn primary" style="margin-top:8px" onclick="saveRecon()">儲存對帳</button>`;
+      recalcRecon();
+    }
+    function recalcRecon(){
+      let s=0; document.querySelectorAll('#partyList .rchk:checked').forEach(ch=>{ s+=PARTYD.charges[+ch.dataset.i].amount; });
+      s=Math.round(s);
+      const el=$('reconSum'); if(!el) return;
+      el.textContent=fmt(s);
+      el.style.color = (s===Math.round(PARTYD.repaid)) ? 'var(--income)' : 'var(--expense)';
+    }
+    function saveRecon(){
+      const items=[]; document.querySelectorAll('#partyList .rchk:checked').forEach(ch=>{ const c=PARTYD.charges[+ch.dataset.i]; items.push({sheet:c.sheet,row:c.row}); });
+      const p=PARTYD.party;
+      google.script.run.withSuccessHandler(r=>{
+        if(r&&r.ok===false){ toast(r.msg||'失敗'); return; }
+        toast('已更新對帳 ✓'); PRECON=false; SETTLE=null; openPartyName(p); reloadAll();
+      }).withFailureHandler(err).reconcileParty(p, items);
     }
     function renderPartyPay(){
       const d=PARTYD;

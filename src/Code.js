@@ -598,13 +598,15 @@ function getPartyDetail(party) {
   charges = charges.map(t => ({
     sheet: t.sheet, row: t.row, date: t.date, time: t.time, amount: t.amount,
     desc: (t.note && t.note.trim()) || groupCat[t.group] || '代墊',
-    flagged: !!t.settle
+    settle: t.settle                 // ''=未定(用 FIFO 推) / 'U'=手動標未還 / 其他(如 'M'、's...')=已還
   }));
-  const flaggedSum = charges.reduce((s, c) => s + (c.flagged ? c.amount : 0), 0);
-  let cover = Math.max(0, repaid - flaggedSum);   // 舊式還款要補標的額度
+  const isPaid = s => s && s !== 'U';                                   // 已還標記（'M' 手動、's...' 還款批次）
+  const paidSum = charges.reduce((s, c) => s + (isPaid(c.settle) ? c.amount : 0), 0);
+  let cover = Math.max(0, repaid - paidSum);   // 還沒被明確標記吃掉的還款額，用「由舊到新」補
   charges.forEach(c => {
-    if (c.flagged) { c.paid = true; return; }            // 新版逐筆：明確已還
-    if (cover >= c.amount - 0.01) { c.paid = true; cover -= c.amount; }   // 舊式：由舊到新補標
+    if (isPaid(c.settle)) c.paid = true;                 // 明確已還
+    else if (c.settle === 'U') c.paid = false;           // 明確未還（對帳整理釘住）
+    else if (cover >= c.amount - 0.01) { c.paid = true; cover -= c.amount; }  // 舊式整筆還款：由舊到新補標
     else c.paid = false;
   });
   const totalCharged = charges.reduce((s, c) => s + c.amount, 0);
@@ -628,7 +630,8 @@ function settleBatch(party, account, items, receivedAmt, excessCat) {
     const r = sh.getRange(it.row, 1, 1, SETTLE_COL).getValues()[0];
     const ok = r[1] === '轉帳' && r[3] === SPLIT_ACCT && String(r[PARTY_COL - 1]).trim() === party;
     if (!ok) throw new Error('有一筆不是這個人的代墊紀錄');
-    if (String(r[SETTLE_COL - 1] || '').trim()) throw new Error('有一筆已經還過了，請重開明細再試');
+    const flag = String(r[SETTLE_COL - 1] || '').trim();
+    if (flag && flag !== 'U') throw new Error('有一筆已經還過了，請重開明細再試');   // 'U'=手動標未還，仍可還
     clearAmt += Number(r[4]) || 0;
     cells.push(sh.getRange(it.row, SETTLE_COL));
   });
@@ -645,6 +648,33 @@ function settleBatch(party, account, items, receivedAmt, excessCat) {
     addTransaction({ type: '收入', amount: tip, date: '', accountOut: '', accountIn: account, category: excessCat || '其他收入', note: '代墊不用找零·' + party });
   }
   return { ok: true, cleared: clearAmt, tip: tip };
+}
+
+/** 對帳整理：手動指定某人「實際已還」的是哪幾筆代墊(paidItems=[{sheet,row}])。
+ *  只改「還款批次」標記(未標→標 'M'；手動標 'M'→取消)，不動任何金額；真實還款批次('s...')不碰。
+ *  用於修正舊資料「整筆還款、沒綁品項」被自動由舊到新標錯的情況。 */
+function reconcileParty(party, paidItems) {
+  party = String(party || '').trim();
+  if (!party) throw new Error('缺少對象');
+  const set = {};
+  (paidItems || []).forEach(it => { set[it.sheet + '|' + it.row] = true; });
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const monthRe = /^\d{4}-\d{2}$/;
+  ss.getSheets().forEach(sh => {
+    if (!monthRe.test(sh.getName())) return;
+    const last = sh.getLastRow();
+    if (last < 2) return;
+    const vals = sh.getRange(2, 1, last - 1, SETTLE_COL).getValues();
+    vals.forEach((r, i) => {
+      if (r[1] !== '轉帳' || r[3] !== SPLIT_ACCT || String(r[PARTY_COL - 1]).trim() !== party) return;
+      const row = i + 2, cur = String(r[SETTLE_COL - 1] || '').trim();
+      if (cur && cur !== 'M' && cur !== 'U') return;   // 真實還款批次 's...' 不動（有金額對應，不該用對帳翻掉）
+      const ticked = !!set[sh.getName() + '|' + row];
+      const want = ticked ? 'M' : 'U';                  // 勾=手動標已還；沒勾=手動釘未還
+      if (cur !== want) { const c = sh.getRange(row, SETTLE_COL); c.setNumberFormat('@'); c.setValue(want); }
+    });
+  });
+  return { ok: true };
 }
 
 /** App 內新增分帳對象：寫進設定分頁 M 欄；回傳更新後的名單 */
