@@ -440,7 +440,22 @@
         <div class="num" id="settleTotal" style="font-size:24px;font-weight:800;color:var(--accent);margin-top:2px">$0</div>
       </div>
       <div class="card" id="settleList"></div>
-      <div class="t2" style="color:var(--muted);text-align:center;margin-top:10px">記錄還款＝對方轉錢進你帳戶、欠款往下扣（不是收入）</div>
+      <div class="t2" style="color:var(--muted);text-align:center;margin-top:10px">點一個人看明細、挑要還的品項打包還款</div>
+      <button class="sheet-btn cancel" onclick="closeSheets()">關閉</button>
+    </div>
+  </div>
+
+  <!-- ===== 某人代墊明細 ＋ 打包還款（浮層）===== -->
+  <div class="overlay" id="partySheet" onclick="if(event.target===this)closeSheets()">
+    <div class="sheet">
+      <div class="grip"></div>
+      <div class="sheet-title" id="partyTitle">代墊明細</div>
+      <div class="sheet-sum" id="partySum" style="padding-top:0;text-align:center;margin-bottom:8px"></div>
+      <div style="display:flex;justify-content:flex-end;margin-bottom:6px">
+        <span class="pill" onclick="copyPartyDetail()">複製明細</span>
+      </div>
+      <div class="card" id="partyList"></div>
+      <div id="partyPay" style="margin-top:10px"></div>
       <button class="sheet-btn cancel" onclick="closeSheets()">關閉</button>
     </div>
   </div>
@@ -1121,39 +1136,101 @@
     function renderSettlements(){
       const d=SETTLE;
       $('settleTotal').textContent = fmt(d.total);
-      const assetOpts = opts(CONFIG.accounts.filter(a=>a.type==='資產' && a.name!==CONFIG.splitAcct));
-      const incomeOpts = opts(CONFIG.categories.filter(c=>c.kind==='收入'));
       $('settleList').innerHTML = d.list.length ? d.list.map((x,i)=>`
-        <div class="row"><div class="mid"><div class="t1">${x.party}</div>
+        <div class="row tap" onclick="openParty(${i})"><div class="mid"><div class="t1">${x.party}</div>
           <div class="t2">${x.last?x.last.category+' · '+x.last.date.slice(5):''}</div></div>
           <div style="display:flex;align-items:center;gap:8px"><span class="num" style="font-weight:700">${fmt(x.owed)}</span>
-          <span class="pill" onclick="$('sf${i}').classList.toggle('hide')">記錄還款</span></div></div>
-        <div class="hide" id="sf${i}" style="padding:2px 14px 12px">
-          <div style="display:flex;align-items:center;gap:8px">
-            <input type="number" inputmode="numeric" id="sfamt${i}" value="${Math.round(x.owed)}" oninput="onSettleAmt(${i},${Math.round(x.owed)})"
-                   style="width:96px;text-align:right;border:1px solid var(--line);border-radius:8px;padding:6px;font-weight:700">
+          <span style="color:var(--muted)">›</span></div></div>`).join('') : '<div class="empty">目前沒有人欠你代墊款</div>';
+    }
+
+    // ---- 某人代墊明細 ＋ 打包還款 ----
+    let PARTYD = null;
+    function openParty(i){ openPartyName(SETTLE.list[i].party); }
+    function openPartyName(p){
+      $('partySheet').classList.add('show');
+      $('partyTitle').textContent = p+' 代墊明細';
+      $('partySum').innerHTML=''; $('partyList').innerHTML=STMT_SKEL; $('partyPay').innerHTML='';
+      google.script.run.withSuccessHandler(d=>{ PARTYD=d; renderParty(); })
+        .withFailureHandler(e=>{ $('partyList').innerHTML='<div class="empty">讀取失敗，請再試一次</div>'; err(e); })
+        .getPartyDetail(p);
+    }
+    function renderParty(){
+      const d=PARTYD;
+      $('partyTitle').textContent = d.party+' 代墊明細';
+      $('partySum').innerHTML = `<span class="t2" style="color:var(--muted)">共代墊 <b style="color:var(--ink)">${fmt(d.totalCharged)}</b> ｜ 已還 <b style="color:var(--income)">${fmt(d.repaid)}</b> ｜ 尚欠 <b style="color:var(--expense)">${fmt(d.owed)}</b></span>`;
+      $('partyList').innerHTML = d.charges.length ? d.charges.map((c,i)=>{
+        const lead = c.paid
+          ? '<span style="color:var(--income);font-weight:700;font-size:12px;flex:none;width:46px;text-align:center">已還✓</span>'
+          : `<input type="checkbox" class="pchk" data-i="${i}" onchange="recalcParty()" style="width:18px;height:18px;accent-color:var(--accent);flex:none">`;
+        const dim = c.paid?'opacity:.5':'';
+        return `<div class="row">${lead}<div class="mid"><div class="t1" style="${dim}">${c.desc}</div>
+          <div class="t2" style="${dim}">${c.date.slice(5)} ${c.time}</div></div>
+          <div class="amt num" style="${dim};color:var(--expense)">-${fmt(c.amount)}</div></div>`;
+      }).join('') : '<div class="empty">沒有代墊紀錄</div>';
+      renderPartyPay();
+    }
+    function renderPartyPay(){
+      const d=PARTYD;
+      if(!d.charges.some(c=>!c.paid)){ $('partyPay').innerHTML='<div style="text-align:center;color:var(--income);font-weight:700;margin:6px 0">已全部還清 ✓</div>'; return; }
+      const assetOpts = opts(CONFIG.accounts.filter(a=>a.type==='資產' && a.name!==CONFIG.splitAcct));
+      const incomeOpts = opts(CONFIG.categories.filter(c=>c.kind==='收入'));
+      const amtStyle='width:96px;text-align:right;border:1px solid var(--line);border-radius:8px;padding:6px;font-weight:700;font-family:Manrope';
+      $('partyPay').innerHTML = `<div class="sect-title" style="margin:2px 2px 6px">打包還款</div>
+        <div class="card" style="padding:10px 14px">
+          <div class="t2" style="color:var(--muted);margin-bottom:8px">勾選上面對方這次要還的品項</div>
+          <div class="field" style="border-top:0;justify-content:space-between"><label>清帳金額</label>
+            <span id="payClear" class="num" style="font-weight:700" data-v="0">$0</span></div>
+          <div class="field" style="justify-content:flex-start;gap:8px"><label>實際收到</label>
+            <input id="payRecv" type="number" inputmode="numeric" oninput="recalcTip()" style="${amtStyle}">
             <span class="t2" style="color:var(--muted)">進</span>
-            <select id="sfacc${i}" style="flex:1;border:1px solid var(--line);border-radius:8px;padding:6px">${assetOpts}</select>
-          </div>
-          <div class="hide" id="sfex${i}" style="margin-top:6px;display:flex;align-items:center;gap:8px">
-            <span class="t2" id="sfexlbl${i}" style="color:var(--muted);white-space:nowrap">多出 記為</span>
-            <select id="sfexcat${i}" style="flex:1;border:1px solid var(--line);border-radius:8px;padding:6px">${incomeOpts}</select>
-          </div>
-          <button class="sheet-btn primary" style="margin-top:6px" onclick="doSettle(${i})">確認還款</button>
-        </div>`).join('') : '<div class="empty">目前沒有人欠你代墊款</div>';
+            <select id="payAcc" style="flex:1;border:1px solid var(--line);border-radius:8px;padding:6px">${assetOpts}</select></div>
+          <div class="hide" id="payTipRow" style="margin-top:6px;display:flex;align-items:center;gap:8px">
+            <span class="t2" id="payTipLbl" style="color:var(--muted);white-space:nowrap">不用找零 記為</span>
+            <select id="payTipCat" style="flex:1;border:1px solid var(--line);border-radius:8px;padding:6px">${incomeOpts}</select></div>
+        </div>
+        <button class="sheet-btn primary" style="margin-top:8px" onclick="doSettleBatch()">確認還款</button>`;
+      recalcParty();
     }
-    function onSettleAmt(i, owed){
-      const ex=(parseFloat($('sfamt'+i).value)||0)-owed;
-      if(ex>0){ $('sfexlbl'+i).textContent=`多出 ${fmt(ex)} 記為`; show('sfex'+i, true); }
-      else show('sfex'+i, false);
+    function recalcParty(){
+      let clear=0; document.querySelectorAll('#partyList .pchk:checked').forEach(ch=>{ clear += PARTYD.charges[+ch.dataset.i].amount; });
+      clear=Math.round(clear);
+      const el=$('payClear'); if(!el) return;
+      el.textContent=fmt(clear); el.dataset.v=clear;
+      if($('payRecv')) $('payRecv').value = clear || '';
+      recalcTip();
     }
-    function doSettle(i){
-      const x=SETTLE.list[i];
-      const excat = $('sfex'+i).classList.contains('hide') ? '' : $('sfexcat'+i).value;
+    function recalcTip(){
+      const clear=+($('payClear').dataset.v||0), recv=parseFloat($('payRecv').value)||0, tip=Math.round(recv-clear);
+      if(tip>0){ $('payTipLbl').textContent=`不用找零 ${fmt(tip)} 記為`; show('payTipRow',true); }
+      else show('payTipRow',false);
+    }
+    function doSettleBatch(){
+      const items=[]; document.querySelectorAll('#partyList .pchk:checked').forEach(ch=>{ const c=PARTYD.charges[+ch.dataset.i]; items.push({sheet:c.sheet,row:c.row}); });
+      if(!items.length){ toast('請勾選要還的品項'); return; }
+      const p=PARTYD.party, acc=$('payAcc').value, recv=$('payRecv').value;
+      const tipCat = $('payTipRow').classList.contains('hide') ? '' : $('payTipCat').value;
       google.script.run.withSuccessHandler(r=>{
         if(r&&r.ok===false){ toast(r.msg||'失敗'); return; }
-        toast('已記錄還款 ✓'); openSettlements(); reloadAll();
-      }).withFailureHandler(err).settleParty(x.party, $('sfacc'+i).value, $('sfamt'+i).value, excat);
+        toast('已記錄還款 ✓'); SETTLE=null; openPartyName(p); reloadAll();
+      }).withFailureHandler(err).settleBatch(p, acc, items, recv, tipCat);
+    }
+    function copyPartyDetail(){
+      const d=PARTYD; if(!d) return;
+      const lines = d.charges.map(c=>`${c.paid?'✓':'•'} ${c.date.slice(5)} ${c.desc} $${Math.round(c.amount)}`);
+      const txt = `${d.party} 代墊明細\n`+lines.join('\n')+`\n———\n共代墊 $${Math.round(d.totalCharged)}｜已還 $${Math.round(d.repaid)}｜尚欠 $${Math.round(d.owed)}`;
+      copyText(txt);
+    }
+    function copyText(txt){
+      if(navigator.clipboard && navigator.clipboard.writeText){
+        navigator.clipboard.writeText(txt).then(()=>toast('已複製明細')).catch(()=>fallbackCopy(txt));
+      } else fallbackCopy(txt);
+    }
+    function fallbackCopy(txt){
+      const ta=document.createElement('textarea'); ta.value=txt;
+      ta.style.position='fixed'; ta.style.opacity='0'; document.body.appendChild(ta); ta.focus(); ta.select();
+      let ok=false; try{ ok=document.execCommand('copy'); }catch(e){ ok=false; }
+      document.body.removeChild(ta);
+      if(ok) toast('已複製明細'); else prompt('長按選取複製：', txt);
     }
 
     // 帳戶 tab 提醒：上期待繳(含繳款日/剩幾天)＋ 即將結帳(提示核對金額/調整結帳日)
@@ -1244,6 +1321,7 @@
       $('editModal').classList.remove('show');
       $('stmtSheet').classList.remove('show');
       $('settleSheet').classList.remove('show');
+      $('partySheet').classList.remove('show');
       $('acctSheet').classList.remove('show');
     }
 

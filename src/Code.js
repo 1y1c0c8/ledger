@@ -6,11 +6,12 @@
 
 const TZ = 'Asia/Taipei';
 const CFG_SHEET = '設定';
-const TXN_HEADERS = ['日期', '類型', '出帳帳戶', '入帳帳戶', '金額', '類別', '備註', '建立時間', '家裡負擔%', '帳單月', '對象', '群組'];
+const TXN_HEADERS = ['日期', '類型', '出帳帳戶', '入帳帳戶', '金額', '類別', '備註', '建立時間', '家裡負擔%', '帳單月', '對象', '群組', '還款批次'];
 const CREATED_COL = 8;   // 「建立時間」固定在第 8 欄（不可用 TXN_HEADERS.length，加欄後會跑掉）
 const BILL_COL = 10;     // 「帳單月」固定在第 10 欄（延期標記：'yyyy-MM'=延到該結帳月；空=照消費日）
 const PARTY_COL = 11;    // 「對象」固定在第 11 欄（分帳/代墊的對象人名）
 const GROUP_COL = 12;    // 「群組」固定在第 12 欄（同一筆分項共用；帳單頁合併顯示用）
+const SETTLE_COL = 13;   // 「還款批次」固定在第 13 欄（代墊逐筆還款標記：空=未還；有值=被該批還款清掉）
 const SPLIT_ACCT = '代墊款';   // 代墊往來用的資產帳戶（別人先欠你的錢；算進淨資產）
 
 const COLORS = {
@@ -180,7 +181,7 @@ function styleMonthSheet_(sh) {
   sh.setFrozenColumns(1);
 
   // 欄寬
-  const W = [130, 64, 110, 110, 100, 90, 220, 140, 80, 80, 90, 90];
+  const W = [130, 64, 110, 110, 100, 90, 220, 140, 80, 80, 90, 90, 90];
   W.forEach((w, i) => sh.setColumnWidth(i + 1, w));
 
   // 格式
@@ -188,10 +189,11 @@ function styleMonthSheet_(sh) {
   sh.getRange('E2:E').setNumberFormat('$#,##0').setHorizontalAlignment('right');
   sh.getRange('H2:H').setNumberFormat('yyyy-mm-dd hh:mm').setFontColor(COLORS.muted);
   sh.getRange('J2:J').setNumberFormat('@');   // 帳單月存純文字（避免 'yyyy-MM' 被當日期）
+  sh.getRange('M2:M').setNumberFormat('@');   // 還款批次存純文字
   sh.getRange('B2:B').setHorizontalAlignment('center');
 
   // 斑馬紋（不蓋到表頭）
-  sh.getRange('A2:L2000').applyRowBanding(SpreadsheetApp.BandingTheme.LIGHT_GREY, false, false);
+  sh.getRange('A2:M2000').applyRowBanding(SpreadsheetApp.BandingTheme.LIGHT_GREY, false, false);
 
   // 用顏色標示交易類型
   const rule = (t, bg, fg) => SpreadsheetApp.newConditionalFormatRule()
@@ -203,7 +205,7 @@ function styleMonthSheet_(sh) {
     rule('轉帳', COLORS.transferBg, COLORS.transferFg)
   ]);
 
-  sh.getRange('A1:L2000').setFontFamily('Noto Sans TC');
+  sh.getRange('A1:M2000').setFontFamily('Noto Sans TC');
 }
 
 /** 給前端：帳戶、類別、可用月份 */
@@ -259,7 +261,8 @@ function addTransaction(t) {
     famPct_(t),              // 家裡負擔%（只對刷卡支出有意義，其餘留空）
     '',                      // 帳單月（延期標記；新增時空白＝照消費日歸期）
     t.party || '',           // 對象（分帳/代墊的人名）
-    t.group || ''            // 群組（同一筆分項共用）
+    t.group || '',           // 群組（同一筆分項共用）
+    t.settle || ''           // 還款批次（代墊逐筆還款標記）
   ]);
   const res = { ok: true, month: month };
   if (t.wantBubble) res.bubble = bubblesFor_([t.accountOut, t.accountIn]);   // 只在使用者直接記帳時算(內部呼叫不算，避免多次掃描)
@@ -288,7 +291,8 @@ function readTxns_(sh) {
       famPct: (r[8] === '' || r[8] == null) ? null : Number(r[8]),  // 家裡負擔%（null=未設/我全出）
       bill: billStr_(r[9]),  // 帳單月覆蓋（延期；''=照消費日；容錯：試算表可能把 'yyyy-MM' 存成日期）
       party: (r[10] == null) ? '' : String(r[10]).trim(),  // 對象（分帳/代墊）
-      group: (r[11] == null) ? '' : String(r[11]).trim()   // 群組（同一筆分項）
+      group: (r[11] == null) ? '' : String(r[11]).trim(),  // 群組（同一筆分項）
+      settle: (r[12] == null) ? '' : String(r[12]).trim()  // 還款批次（代墊逐筆還款標記）
     };
   }).filter(x => x.type).reverse();
 }
@@ -569,6 +573,78 @@ function settleParty(party, account, amount, excessCat) {
     addTransaction({ type: '收入', amount: excess, date: '', accountOut: '', accountIn: account, category: excessCat || '其他收入', note: '代墊找零/跑腿費·' + party });
   }
   return { ok: true };
+}
+
+/** 某對象的代墊明細：逐筆代墊(日期/描述/金額/已還否)＋已還總額＋尚欠。
+ *  描述優先序：該筆備註 → 同 group 那筆支出的類別(例如網路費) → 「代墊」。
+ *  已還判定：有「還款批次」標記＝已還(新版逐筆)；其餘用舊式還款總額由舊到新補標(相容舊資料)。 */
+function getPartyDetail(party) {
+  party = String(party || '').trim();
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const monthRe = /^\d{4}-\d{2}$/;
+  const groupCat = {};         // group → 該筆支出的類別（描述後備）
+  let charges = [];            // 此人的代墊列
+  let repaid = 0;              // 此人的還款總額（代墊款→帳戶）
+  ss.getSheets().forEach(sh => {
+    if (!monthRe.test(sh.getName())) return;
+    readTxns_(sh).forEach(t => {
+      if (t.group && t.type === '支出' && t.category && groupCat[t.group] == null) groupCat[t.group] = t.category;
+      if ((t.party || '').trim() !== party || t.type !== '轉帳') return;
+      if (t.accountIn === SPLIT_ACCT) charges.push(t);          // 代墊（別人欠你）
+      else if (t.accountOut === SPLIT_ACCT) repaid += t.amount; // 還款（欠款減少）
+    });
+  });
+  charges.sort((a, b) => (a.date + a.time < b.date + b.time ? -1 : 1));   // 由舊到新
+  charges = charges.map(t => ({
+    sheet: t.sheet, row: t.row, date: t.date, time: t.time, amount: t.amount,
+    desc: (t.note && t.note.trim()) || groupCat[t.group] || '代墊',
+    flagged: !!t.settle
+  }));
+  const flaggedSum = charges.reduce((s, c) => s + (c.flagged ? c.amount : 0), 0);
+  let cover = Math.max(0, repaid - flaggedSum);   // 舊式還款要補標的額度
+  charges.forEach(c => {
+    if (c.flagged) { c.paid = true; return; }            // 新版逐筆：明確已還
+    if (cover >= c.amount - 0.01) { c.paid = true; cover -= c.amount; }   // 舊式：由舊到新補標
+    else c.paid = false;
+  });
+  const totalCharged = charges.reduce((s, c) => s + c.amount, 0);
+  return { party: party, charges: charges, totalCharged: totalCharged, repaid: repaid, owed: totalCharged - repaid };
+}
+
+/** 打包還款：清掉選定的幾筆代墊(items=[{sheet,row}])，實收 receivedAmt(≥清帳金額)，尾差記收入(不用找零)。
+ *  清帳金額由後端重算(選定列加總)，不信前端；並把那幾列蓋上同一批次標記。 */
+function settleBatch(party, account, items, receivedAmt, excessCat) {
+  party = String(party || '').trim();
+  if (!party) throw new Error('缺少對象');
+  if (!account) throw new Error('缺少入帳帳戶');
+  items = items || [];
+  if (!items.length) throw new Error('請至少選一筆代墊');
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  let clearAmt = 0;
+  const cells = [];
+  items.forEach(it => {
+    const sh = ss.getSheetByName(it.sheet);
+    if (!sh || it.row < 2 || it.row > sh.getLastRow()) throw new Error('代墊紀錄已變動，請重開明細再試');
+    const r = sh.getRange(it.row, 1, 1, SETTLE_COL).getValues()[0];
+    const ok = r[1] === '轉帳' && r[3] === SPLIT_ACCT && String(r[PARTY_COL - 1]).trim() === party;
+    if (!ok) throw new Error('有一筆不是這個人的代墊紀錄');
+    if (String(r[SETTLE_COL - 1] || '').trim()) throw new Error('有一筆已經還過了，請重開明細再試');
+    clearAmt += Number(r[4]) || 0;
+    cells.push(sh.getRange(it.row, SETTLE_COL));
+  });
+  clearAmt = Math.round(clearAmt);
+  const received = Math.round(Number(receivedAmt));
+  if (!(clearAmt > 0)) throw new Error('清帳金額需大於 0');
+  if (!(received >= clearAmt)) throw new Error('實際收到不能小於清帳金額（否則請少勾幾筆）');
+
+  const batch = 's' + new Date().getTime();
+  cells.forEach(c => { c.setNumberFormat('@'); c.setValue(batch); });
+  addTransaction({ type: '轉帳', amount: clearAmt, date: '', accountOut: SPLIT_ACCT, accountIn: account, category: '代墊還款', note: batch, party: party });
+  const tip = received - clearAmt;
+  if (tip > 0) {
+    addTransaction({ type: '收入', amount: tip, date: '', accountOut: '', accountIn: account, category: excessCat || '其他收入', note: '代墊不用找零·' + party });
+  }
+  return { ok: true, cleared: clearAmt, tip: tip };
 }
 
 /** App 內新增分帳對象：寫進設定分頁 M 欄；回傳更新後的名單 */
