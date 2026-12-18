@@ -1189,17 +1189,23 @@
         <button class="sheet-btn primary" style="margin-top:8px" onclick="saveRecon()">儲存對帳</button>`;
       recalcRecon();
     }
-    // 用「已收還款總額」反推：找出加起來剛好等於它的代墊組合，自動勾起來當建議
+    // 逐筆還款配對：每筆還款(有日期)只在「它之前、還沒配掉」的代墊裡湊剛好的組合，依還款日期先後處理
     function autoMatch(){
-      const d=PARTYD, target=Math.round(d.repaid);
-      if(target<=0){ toast('沒有還款紀錄可配對'); return; }
-      const items=d.charges.map((c,i)=>({i, a:Math.round(c.amount)}));
-      const pick=subsetSum(items, target);
-      if(!pick){ toast('湊不出剛好等於已收款的組合，可能有部分款／找零，請手動勾'); return; }
-      const picked={}; pick.forEach(i=>picked[i]=true);
-      document.querySelectorAll('#partyList .rchk').forEach(ch=>{ ch.checked = !!picked[+ch.dataset.i]; });
+      const d=PARTYD;
+      const repays=(d.repays||[]).slice().sort((a,b)=> a.date<b.date?-1:1);
+      if(!repays.length){ toast('沒有還款紀錄可配對'); return; }
+      const charges=d.charges.map((c,i)=>({i, a:Math.round(c.amount), date:c.date, used:false}));
+      const matched={}; let got=0, failed=0;
+      repays.forEach(r=>{
+        const pool=charges.filter(c=>!c.used && c.date<=r.date);   // 只能還這筆還款日期之前的
+        const pick=subsetSum(pool.map(c=>({i:c.i, a:c.a})), Math.round(r.amount));
+        if(pick){ pick.forEach(idx=>{ matched[idx]=true; charges[charges.findIndex(x=>x.i===idx)].used=true; }); got++; }
+        else failed++;
+      });
+      if(!got){ toast('湊不出剛好的組合，可能有部分款／找零，請手動勾'); return; }
+      document.querySelectorAll('#partyList .rchk').forEach(ch=>{ ch.checked = !!matched[+ch.dataset.i]; });
       recalcRecon();
-      toast('已帶入配對建議，請核對再存');
+      toast(failed ? '部分還款已配對，其餘請手動核對' : '已帶入配對建議，請核對再存');
     }
     function subsetSum(items, target){
       const arr=items.slice().sort((x,y)=>y.a-x.a);   // 大到小，加速剪枝

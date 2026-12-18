@@ -585,13 +585,14 @@ function getPartyDetail(party) {
   const groupCat = {};         // group → 該筆支出的類別（描述後備）
   let charges = [];            // 此人的代墊列
   let repaid = 0;              // 此人的還款總額（代墊款→帳戶）
+  const repays = [];           // 此人每一筆還款 {date, amount}（供時間序配對：還款只還其之前的代墊）
   ss.getSheets().forEach(sh => {
     if (!monthRe.test(sh.getName())) return;
     readTxns_(sh).forEach(t => {
       if (t.group && t.type === '支出' && t.category && groupCat[t.group] == null) groupCat[t.group] = t.category;
       if ((t.party || '').trim() !== party || t.type !== '轉帳') return;
       if (t.accountIn === SPLIT_ACCT) charges.push(t);          // 代墊（別人欠你）
-      else if (t.accountOut === SPLIT_ACCT) repaid += t.amount; // 還款（欠款減少）
+      else if (t.accountOut === SPLIT_ACCT) { repaid += t.amount; repays.push({ date: t.date, amount: t.amount }); } // 還款
     });
   });
   charges.sort((a, b) => (a.date + a.time < b.date + b.time ? -1 : 1));   // 由舊到新
@@ -610,7 +611,7 @@ function getPartyDetail(party) {
     else c.paid = false;
   });
   const totalCharged = charges.reduce((s, c) => s + c.amount, 0);
-  return { party: party, charges: charges, totalCharged: totalCharged, repaid: repaid, owed: totalCharged - repaid };
+  return { party: party, charges: charges, repays: repays, totalCharged: totalCharged, repaid: repaid, owed: totalCharged - repaid };
 }
 
 /** 打包還款：清掉選定的幾筆代墊(items=[{sheet,row}])，實收 receivedAmt(≥清帳金額)，尾差記收入(不用找零)。
