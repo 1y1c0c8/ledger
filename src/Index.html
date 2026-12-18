@@ -273,6 +273,25 @@
 
     <!-- ===== 統計 ===== -->
     <section id="viewStats" class="hide">
+      <!-- 搜尋（可收合）-->
+      <div class="card" id="searchCard" style="padding:0;margin-bottom:10px;overflow:hidden">
+        <div class="field" style="border-top:0;cursor:pointer" onclick="toggleSearch()">
+          <label style="color:var(--ink);font-weight:700">🔍 搜尋紀錄</label>
+          <span id="searchCaret" style="flex:1;text-align:right;color:var(--muted)">﹀</span>
+        </div>
+        <div id="searchBody" class="hide">
+          <div class="field"><label>從</label><input type="date" id="sqFrom"></div>
+          <div class="field"><label>到</label><input type="date" id="sqTo"></div>
+          <div class="field"><label>類別</label><select id="sqCat"></select></div>
+          <div class="field"><label>關鍵字</label><input type="text" id="sqKw" placeholder="備註／類別／帳戶／對象"></div>
+          <div style="display:flex;gap:8px;padding:12px 18px">
+            <button class="sheet-btn primary" style="flex:1" onclick="doSearch()">搜尋</button>
+            <button class="sheet-btn cancel" style="flex:none;padding:0 18px" onclick="clearSearch()">清除</button>
+          </div>
+          <div class="sect-title" id="searchResTitle" style="display:none">結果</div>
+          <div id="searchResList" style="display:none"></div>
+        </div>
+      </div>
       <!-- 期間：日 / 月 / 年 -->
       <div class="seg" id="granSeg">
         <button data-on="day" onclick="setGran('day')">日</button>
@@ -490,7 +509,7 @@
   <script>
     let CONFIG = null, TYPE = '支出', pieChart = null;
     let ENTRYMONTH = null;                 // 記帳頁固定看當月
-    let LASTENTRY = null, STAT = null, BAL = null, EDITING = null;
+    let LASTENTRY = null, STAT = null, BAL = null, EDITING = null, SEARCHRES = null;
     let GRAN = 'month', STATKEY = null, PIEKIND = '支出', PIEACCT = '__all__';
     let PAYFAM = 0, EPAYFAM = 0;            // 付款方：家裡負擔%（記帳表單 / 編輯視窗）
     let SPLITON = false, SETTLE = null;     // 分帳模式 / 代墊往來資料
@@ -972,6 +991,44 @@
       }).withFailureHandler(err).reverseCardPaid(STMTCARD, STMTYM);
     }
 
+    // ---- 搜尋 ----
+    let SEARCHINIT = false;
+    function toggleSearch(){
+      const body=$('searchBody'), open=body.classList.contains('hide');
+      if(open && !SEARCHINIT){
+        // 類別下拉：全部 ＋ 支出類別 ＋ 收入類別
+        const cats=(CONFIG&&CONFIG.categories)||[];
+        $('sqCat').innerHTML = '<option value="">全部類別</option>'
+          + opts(cats.filter(c=>c.kind==='支出')) + opts(cats.filter(c=>c.kind==='收入'));
+        SEARCHINIT=true;
+      }
+      body.classList.toggle('hide');
+      $('searchCaret').textContent = open ? '︿' : '﹀';
+    }
+    let SEARCHQ = null;
+    function clearSearch(){
+      $('sqFrom').value=''; $('sqTo').value=''; $('sqCat').value=''; $('sqKw').value='';
+      $('searchResList').style.display='none'; $('searchResTitle').style.display='none';
+      $('searchResList').innerHTML=''; SEARCHRES=null; SEARCHQ=null;
+    }
+    function doSearch(){
+      const q={ from:$('sqFrom').value, to:$('sqTo').value, category:$('sqCat').value, keyword:$('sqKw').value.trim() };
+      if(!q.from && !q.to && !q.category && !q.keyword){ toast('請至少給一個條件'); return; }
+      runSearch(q);
+    }
+    function runSearch(q){
+      SEARCHQ=q;
+      const title=$('searchResTitle'), list=$('searchResList');
+      title.style.display=''; list.style.display='';
+      title.textContent='搜尋中…'; list.innerHTML=STMT_SKEL;
+      google.script.run.withSuccessHandler(r=>{
+        SEARCHRES=r;
+        title.textContent = r.count ? `結果 ${r.count} 筆${r.capped?'（只顯示前 500）':''}` : '結果';
+        list.innerHTML = r.txns.length ? r.txns.map(rowHtml).join('') : '<div class="empty">沒有符合的紀錄</div>';
+      }).withFailureHandler(e=>{ title.textContent='結果'; list.innerHTML='<div class="empty">搜尋失敗，請再試一次</div>'; err(e); })
+        .searchTxns(q);
+    }
+
     // ---- 統計頁：日 / 月 / 年 ----
     function setGran(g){
       GRAN = g; statShown = PAGE;
@@ -1344,6 +1401,7 @@
       loadEntry();
       if(STAT) loadStats();
       if(BAL) loadBalances();
+      if(SEARCHQ) runSearch(SEARCHQ);   // 重搜，避免編輯/刪除後列號位移造成明細誤判
     }
 
     function drawPie(pie){
@@ -1368,7 +1426,7 @@
     // ===== 點一筆 → 操作選單 =====
     // 紀錄可能來自記帳的本月最近，或統計的期間明細；用 sheet+row 定位（row 在不同分頁會重複）
     function findTxn(sheet, row){
-      for(const pool of [LASTENTRY && LASTENTRY.txns, STAT && STAT.txns]){
+      for(const pool of [LASTENTRY && LASTENTRY.txns, STAT && STAT.txns, SEARCHRES && SEARCHRES.txns]){
         if(pool){ const t = pool.find(x=>x.sheet===sheet && x.row===row); if(t) return t; }
       }
       return null;

@@ -316,6 +316,38 @@ function getMonthData(month) {
   return { month: month, txns: readTxns_(sh) };
 }
 
+/** 搜尋交易：時間區間(from/to, 'yyyy-MM-dd') ＋ 類別(category, 空=全部) ＋ 關鍵字(keyword, 比對備註/類別/帳戶/對象)
+ *  只掃落在 from~to 月份範圍內的分頁；回傳最新在前，上限 500 筆。 */
+function searchTxns(opts) {
+  opts = opts || {};
+  const from = (opts.from || '').trim();          // 含
+  const to = (opts.to || '').trim();              // 含
+  const cat = (opts.category || '').trim();
+  const kw = (opts.keyword || '').trim().toLowerCase();
+  const fromM = from ? from.slice(0, 7) : '0000-00';
+  const toM = to ? to.slice(0, 7) : '9999-99';
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const monthRe = /^\d{4}-\d{2}$/;
+  let out = [];
+  ss.getSheets().forEach(sh => {
+    const name = sh.getName();
+    if (!monthRe.test(name) || name < fromM || name > toM) return;
+    readTxns_(sh).forEach(t => {
+      if (from && t.date < from) return;
+      if (to && t.date > to) return;
+      if (cat && t.category !== cat) return;
+      if (kw) {
+        const hay = [t.note, t.category, t.accountOut, t.accountIn, t.party].join(' ').toLowerCase();
+        if (hay.indexOf(kw) < 0) return;
+      }
+      out.push(t);
+    });
+  });
+  out.sort((a, b) => (a.date + (a.time || '') < b.date + (b.time || '') ? 1 : -1));   // 新→舊
+  const capped = out.length > 500;
+  return { txns: out.slice(0, 500), count: out.length, capped: capped };
+}
+
 /** 統計頁用：依「日/月/年」聚合收入、支出、結餘、分布與明細
  *  gran：'day' | 'month' | 'year'
  *  key ：day→'yyyy-MM-dd'、month→'yyyy-MM'、year→'yyyy' */
